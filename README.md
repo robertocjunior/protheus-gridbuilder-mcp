@@ -68,7 +68,8 @@ Then open a new agent session. For other agents, `gridbuilder install print` sho
   (`%LOCALAPPDATA%\gridbuilder\backup` on Windows).
 - If someone changed the grid after the agent read it, the change is refused.
 - Queries are tested before saving. Only `SELECT` is accepted.
-- New grids are visible to administrators only, until you release them.
+- The agent must ask you the code, the title and who gets access of every new grid. It may suggest, but the server refuses the grid until
+  the agent states that you confirmed.
 - The password never goes through the agent. On Windows and WSL you type it only in the Windows sign-in dialog, and it is encrypted with
   DPAPI for your Windows user. The dialog opens again if Protheus rejects the login. On other systems `gridbuilder config` asks for it in
   the terminal and stores it in a file only your user can read, **not encrypted**.

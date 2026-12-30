@@ -3,6 +3,9 @@
 The JSON keys and the values of `tipo` are fixed by the Grid Builder and are partly in Portuguese: copy them literally.
 Everything a person reads (`title`, `nome`, visible text of `opcoes`) goes in the **language of the user**, with correct accents.
 
+**Ask the user the `code`, `title` and access (`allowed_groups`) of every new grid, linked ones included.** You may suggest, but never use a
+suggestion before the answer.
+
 Contents: 1 Structure, 2 Layouts, 3 SQL, 4 Parameters and constants, 5 Columns, 6 Links, 7 Permissions, 8 Changing a grid,
 9 Troubleshooting, 10 Example
 
@@ -32,7 +35,7 @@ A grid is one object. Grids linked to each other go together, main one first.
 | `hidden` | `true` = not in the menu, opens only through a link |
 
 May be omitted (filled in for you): `index`, `id`, `pos`, `width`, `decimals`, `type` (`C`), `tamanho`, `decimais`, `opcoes`, `load_*`,
-`hidden` (`false`), `allowed_groups` (`["000000"]`), `layout` (`1x1`), `params` (`[]`). `opcoes` may be a list: `["1=Open", "2=Paid"]`.
+`hidden` (`false`), `layout` (`1x1`), `params` (`[]`). `opcoes` may be a list: `["1=Open", "2=Paid"]`.
 
 Limits: 900,000 bytes and only Windows-1252 characters (accents are fine, emoji are not).
 
@@ -144,8 +147,8 @@ Clicking the cell opens another grid with filters taken from the row:
 
 ## 7. Permissions
 
-`allowed_groups`: Protheus user group codes. `[]` = **everyone**. Default `["000000"]` (administrators), so the user can check before
-releasing it. Use other groups, or `[]`, only when asked. Replacing a grid keeps its current permissions and visibility.
+`allowed_groups`: Protheus user group codes. `[]` = **everyone**. `["000000"]` = administrators only, a good
+suggestion while the user checks the report. There is no default: always ask who gets access. Replacing a grid keeps its current permissions and visibility.
 Grids opened by link that were public, or had the same groups as the parent, follow the permissions of the parent.
 
 ## 8. Changing a grid
@@ -169,7 +172,7 @@ Grids opened by link that were public, or had the same groups as the parent, fol
 
 ```json
 {"grids": [
-  {"code": "SAMPLE", "title": "Invoices by Customer",
+  {"code": "SAMPLE", "title": "Invoices by Customer", "allowed_groups": ["000000"],
    "tables": [{"title": "Customers",
      "sql": "SELECT SF2.F2_FILIAL AS BRANCH, SF2.F2_CLIENTE AS CUSTOMER, SF2.F2_LOJA AS STORE, RTRIM(MAX(ISNULL(SA1.A1_NOME, ''))) AS NAME, MIN(SF2.F2_EMISSAO) AS FIRSTNF, MAX(SF2.F2_EMISSAO) AS LASTNF, COUNT(*) AS QTY, CAST(SUM(SF2.F2_VALBRUT) AS DECIMAL(15,2)) AS TOTAL FROM SF2010 SF2 LEFT JOIN SA1010 SA1 ON SA1.A1_FILIAL = ' ' AND SA1.A1_COD = SF2.F2_CLIENTE AND SA1.A1_LOJA = SF2.F2_LOJA AND SA1.D_E_L_E_T_ = ' ' WHERE SF2.D_E_L_E_T_ = ' ' AND SF2.F2_FILIAL IN ($CFILIAIS) AND SF2.F2_EMISSAO BETWEEN $PDTFROM AND $PDTTO AND ($PCUSTOMER = '' OR SF2.F2_CLIENTE = $PCUSTOMER) GROUP BY SF2.F2_FILIAL, SF2.F2_CLIENTE, SF2.F2_LOJA ORDER BY TOTAL DESC",
      "columns": [
@@ -184,7 +187,7 @@ Grids opened by link that were public, or had the same groups as the parent, fol
      {"tag": "$PDTFROM", "tipo": "Data", "obrigatorio": true, "nome": "Issued from"},
      {"tag": "$PDTTO", "tipo": "Data", "obrigatorio": true, "nome": "Issued to"},
      {"tag": "$PCUSTOMER", "tipo": "Caractere", "nome": "Customer (blank = all)", "tamanho": 6}]},
-  {"code": "SAMPLENF", "title": "Customer Invoices", "hidden": true,
+  {"code": "SAMPLENF", "title": "Customer Invoices", "hidden": true, "allowed_groups": ["000000"],
    "tables": [{"title": "Invoices",
      "sql": "SELECT SF2.F2_DOC AS INVOICE, SF2.F2_SERIE AS SERIES, SUBSTRING(SF2.F2_EMISSAO, 7, 2) + '/' + SUBSTRING(SF2.F2_EMISSAO, 5, 2) + '/' + SUBSTRING(SF2.F2_EMISSAO, 1, 4) AS ISSUED, CAST(SF2.F2_VALBRUT AS DECIMAL(15,2)) AS AMOUNT FROM SF2010 SF2 WHERE SF2.D_E_L_E_T_ = ' ' AND SF2.F2_FILIAL = $PBRANCH AND SF2.F2_CLIENTE = $PCUSTOMER AND SF2.F2_LOJA = $PSTORE AND SF2.F2_EMISSAO BETWEEN $PDTFROM AND $PDTTO ORDER BY SF2.F2_EMISSAO, SF2.F2_DOC",
      "columns": [

@@ -20,7 +20,10 @@ INSTRUCTIONS = """Protheus Grid Builder: reads and writes report grids directly 
 - Call grid_format once before building or changing a grid. Never invent tables or fields.
 - Flow: grid_list, grid_read (when changing), grid_test, grid_save. When changing, send back the full grid from grid_read with only the requested change.
 - Use the default environment unless the user names another. Use prd only when the user asks for it.
-- New grids are for administrators only (000000). Release to other groups, or everyone, only when asked.
+- ALWAYS ask the user, before saving or writing a new grid: its code, its title (the name people see) and who gets access. This includes
+  grids opened by link. You may suggest values (check free codes with grid_list and group names with grid_groups), but never use a
+  suggestion or a default before the user answers. Only an item the user already stated explicitly needs no question.
+- The same goes for changing a title or permissions: never deduce the new value.
 - A window asks the user before deleting a grid not created in this session, and before every change in prd. Tell them it will open. If denied, do not retry.
 - The first call, or a rejected password, opens a login window. Never ask for the password in the chat or read the stored login.
 - To hand over a JSON file: grid_export (existing grid) or grid_write_file (not saved). The user imports it with "Importar Grid".
@@ -99,6 +102,18 @@ def note_propagated(env, codes):
     if any((env, c) in created for c in codes):
         now = catalog(env)
         note(env, {c: now[c]["revision"] for c in codes if c in now})
+
+
+def require_answers(a, raw, codes):
+    """Code, title and access of a new grid come from the user, never from a deduction or default."""
+    new = [g for g in raw if str(g.get("code") or "").strip().upper() in codes]
+    lacking = [str(g["code"]) for g in new if not isinstance(g.get("allowed_groups"), list)]
+    if lacking:
+        raise Failure(f"allowed_groups missing in {', '.join(lacking)}. Ask the user who gets access; there is no default.")
+    if new and a.get("confirmed_by_user") is not True:
+        raise Failure("Nothing was done. Ask the user to confirm the code, title and access of each new grid, and wait for the answer. Then "
+                      "repeat with confirmed_by_user=true. Current values:\n- " + "\n- ".join(
+                          f"{g['code']} | {g.get('title')} | {', '.join(map(str, g['allowed_groups'])) or 'ALL users'}" for g in new))
 
 
 def authorize(env, action, grids, fields, reason, why="why_prd"):
@@ -201,6 +216,7 @@ def grid_save(a):
     lacking = [c for c in exist if not revisions.get(c)]
     if lacking:
         raise Failure(f"Missing revision of {', '.join(lacking)} in 'revisions'. Read it with grid_read before changing.")
+    require_answers(a, a["grids"], {g["code"] for g in gs} - set(exist))
     public = [g["code"] for g in gs if g["code"] not in now and not g["allowed_groups"]]
     if public and not a.get("public"):
         raise Failure(f"{', '.join(public)} would be open to ALL users. Send public=true only if the user asked for it.")
@@ -301,6 +317,7 @@ def grid_export(a):
 def grid_write_file(a):
     folder = _folder(a)
     gs, warnings = prepare(a.get("grids"))
+    require_answers(a, a["grids"], {g["code"] for g in gs})
     path = write_json(folder / f"grid_{gs[0]['code'].lower()}_{time.strftime('%Y%m%d_%H%M%S')}.json", gs)
     return {"file": path, "warnings": warnings, "note": "Only the format was validated; the SQL was not executed."}
 
@@ -312,6 +329,8 @@ CODE = {"type": "string", "description": "Grid code, e.g. SAL001"}
 GRID = {"type": "object", "description": "Grid as described by grid_format, with 'sql' in each table"}
 ENV = {"type": "string", "enum": list(config.ENVS), "description": "Default: the one configured by the user"}
 REASON = {"type": "string", "description": "Why, in the language of the user. Shown in the authorization window. Required in prd."}
+CONFIRMED = {**BOOL, "description": "true only if the user stated or confirmed, in this conversation, the code, title and access of every "
+             "new grid sent. Never set it from your own deduction: ask first."}
 FOLDER = {"type": "string", "description": "Destination folder, full path"}
 
 
@@ -338,12 +357,13 @@ TOOLS = [
          {"grid": GRID, "code": CODE, "rows": {"type": "integer", "minimum": 0, "maximum": 100},
           "values": {"type": "object", "description": "Value per parameter, e.g. {\"$PDTFROM\": \"20270101\"}. Dates as YYYYMMDD."}}, readonly=True),
     tool(grid_save, "Saves report grids, all or nothing. 'create': new codes. 'update': replaces the whole grid; new codes may go along. "
+         "BEFORE creating, ask the user the code, title and who gets access of each new grid; suggest if useful, never decide. "
          "Validates and tests the queries first, and keeps a copy of what is replaced. Text shown to people in the language of the user.",
          {"mode": {"type": "string", "enum": ["create", "update"]}, "grids": {"type": "array", "items": GRID, "minItems": 1},
           "revisions": {"type": "object", "description": "For update: {code: revision} from grid_read"},
-          "public": {**BOOL, "description": "Allows a new grid with empty allowed_groups (all users)"}, "reason": REASON},
+          "public": {**BOOL, "description": "Allows a new grid with empty allowed_groups (all users)"}, "confirmed_by_user": CONFIRMED, "reason": REASON},
          ["mode", "grids"], destructive=True),
-    tool(grid_permissions, "Sets the groups that can open a grid (replaces the list). Grids opened by link that were public or had the same groups follow.",
+    tool(grid_permissions, "Sets the groups that can open a grid (replaces the list). The user must say which groups: ask, never deduce. Grids opened by link that were public or had the same groups follow.",
          {"code": CODE, "groups": {"type": "array", "items": STR, "description": "Codes, e.g. [\"000000\", \"000012\"]"},
           "public": {**BOOL, "description": "Required with an empty list: opens to everyone"}, "reason": REASON}, ["code", "groups"], destructive=True),
     tool(grid_hide, "Hides a grid from the menu (it still opens by link) or shows it again.",
@@ -353,8 +373,9 @@ TOOLS = [
          ["code"], destructive=True),
     tool(grid_export, "Exports a saved grid to a .json file accepted by the 'Importar Grid' menu.",
          {"code": CODE, "folder": FOLDER, "dependencies": {**BOOL, "description": "Include the grids opened by link (default true)"}}, ["code", "folder"]),
-    tool(grid_write_file, "Validates grids and writes the .json file for 'Importar Grid' without saving in Protheus. Works offline.",
-         {"grids": {"type": "array", "items": GRID, "minItems": 1}, "folder": FOLDER}, ["grids", "folder"], env=False),
+    tool(grid_write_file, "Validates grids and writes the .json file for 'Importar Grid' without saving in Protheus. Works offline. "
+         "BEFORE, ask the user the code, title and who gets access of each grid.",
+         {"grids": {"type": "array", "items": GRID, "minItems": 1}, "folder": FOLDER, "confirmed_by_user": CONFIRMED}, ["grids", "folder"], env=False),
 ]
 FUNCS = {n: f for n, f, _ in TOOLS}
 

@@ -20,7 +20,7 @@ from gridbuilder.validator import prepare
 
 
 def grid(code="NEW", **k):
-    return {"code": code, "title": "Título " + code, "tables": [
+    return {"code": code, "title": "Título " + code, "allowed_groups": ["000000"], "tables": [
         {"sql": "SELECT A1_COD AS COD FROM SA1010 WHERE D_E_L_E_T_ = ' ' ORDER BY A1_COD", "columns": [{"field": "COD"}]}], **k}
 
 
@@ -98,7 +98,7 @@ class Rules(Isolated):
         self.addCleanup(s.apis.clear)
 
     def create(self, code="NEW", **k):
-        return s.grid_save({"mode": "create", "grids": [grid(code)], **k})
+        return s.grid_save({"mode": "create", "grids": [grid(code)], "confirmed_by_user": True, **k})
 
     def update_old(self, **k):
         return s.grid_save({"mode": "update", "grids": [grid("OLD", title="X")], "revisions": {"OLD": self.hml.rev("OLD")}, **k})
@@ -168,6 +168,17 @@ class Rules(Isolated):
         with self.assertRaisesRegex(Failure, "Already exists"):
             self.create("OLD")
 
+    def test_new_grid_needs_answers_from_the_user(self):
+        no_access = {k: v for k, v in grid().items() if k != "allowed_groups"}
+        for f, extra in ((s.grid_save, {"mode": "create"}), (s.grid_write_file, {"folder": str(self.tmp / "x")})):
+            with self.assertRaisesRegex(Failure, "Ask the user to confirm"):
+                f({"grids": [grid()], **extra})
+            with self.assertRaisesRegex(Failure, "who gets access"):
+                f({"grids": [no_access], "confirmed_by_user": True, **extra})
+        with self.assertRaisesRegex(Failure, "NEW \\| Título NEW"):  # new grid sent along with an update
+            s.grid_save({"mode": "update", "grids": [grid("OLD"), grid()], "revisions": {"OLD": self.hml.rev("OLD")}})
+        self.assertEqual((list(self.hml.base), (self.tmp / "x").exists()), (["OLD"], False))
+
     def test_update_needs_revision(self):
         with self.assertRaisesRegex(Failure, "revision"):
             s.grid_save({"mode": "update", "grids": [grid("OLD")]})
@@ -182,12 +193,12 @@ class Rules(Isolated):
 
     def test_public_only_when_explicit(self):
         with self.assertRaisesRegex(Failure, "ALL"):
-            s.grid_save({"mode": "create", "grids": [grid(allowed_groups=[])]})
+            s.grid_save({"mode": "create", "grids": [grid(allowed_groups=[])], "confirmed_by_user": True})
         with self.assertRaisesRegex(Failure, "ALL"):
             s.grid_permissions({"code": "OLD", "groups": []})
 
     def test_files_are_valid_and_keep_accents(self):
-        for r in (s.grid_export({"code": "OLD", "folder": str(self.tmp / "a")}), s.grid_write_file({"grids": [grid()], "folder": str(self.tmp / "b")})):
+        for r in (s.grid_export({"code": "OLD", "folder": str(self.tmp / "a")}), s.grid_write_file({"grids": [grid()], "folder": str(self.tmp / "b"), "confirmed_by_user": True})):
             text = Path(r["file"]).read_text("utf-8")
             self.assertIn("Título", text)
             prepare([json.loads(text)])
