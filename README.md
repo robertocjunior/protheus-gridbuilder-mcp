@@ -6,6 +6,8 @@ language; the agent writes the SQL, tests it, saves the grid, sets permissions a
 It is an [MCP](https://modelcontextprotocol.io) server plus a `gridbuilder` terminal command. It works with **Claude Code**,
 **Antigravity CLI (`agy`, Gemini)**, Gemini CLI and any other agent that supports MCP over stdio. Python only, no dependencies.
 
+> Status: `gridbuilder install` registers the server in `agy`, but a full session with Gemini has not been tested yet.
+
 ```text
 agent <--MCP--> gridbuilder <--HTTPS--> Protheus REST (zApiGridBuilder.tlpp) <--> grid table
 ```
