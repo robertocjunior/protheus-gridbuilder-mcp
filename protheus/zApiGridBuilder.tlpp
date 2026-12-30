@@ -1,0 +1,1145 @@
+#INCLUDE "tlpp-core.th"
+#INCLUDE "tlpp-rest.th"
+#INCLUDE "totvs.ch"
+
+// Protheus parameter (SX6, type C) with the databases where this API may answer, separated by ";".
+// Empty or missing: every route returns HTTP 403. This keeps the API off in an environment copied from another.
+#Define GBR_PARDB     "MV_ZGRAPIB"
+
+// Administrators group: the only one with access to the API
+#Define GBR_GRPADM    "000000"
+
+// Row limit per table when testing a query
+#Define GBR_MAXLIN    100
+
+#Define GBR_LAYOUTS   {"1x1", "1x2", "2x1", "1T2B", "2T1B", "1L2R", "2L1R", "1x3", "3x1", "2x2", "1x4", "4x1"}
+#Define GBR_BLOQUEIO  {"UPDATE", "DELETE", "INSERT", "DROP", "ALTER", "TRUNCATE", "EXEC", "EXECUTE", "CREATE", "MERGE", "GRANT", "REVOKE", "INTO", "OPENROWSET", "OPENQUERY", "OPENDATASOURCE"}
+
+/*/{Protheus.doc} zApiGridBuilder
+Grid Builder REST API. Reads and writes the grids of the table in parameter MV_ZGRIDTB, without screens.
+
+GET    /api/v1/gridbuilder/status                      API and user status
+GET    /api/v1/gridbuilder/grids                       lists the grids
+GET    /api/v1/gridbuilder/grids/:code                 grid and dependencies, in the "Exportar Grid" format
+POST   /api/v1/gridbuilder/grids                       creates or replaces grids (all or nothing)
+POST   /api/v1/gridbuilder/test                        runs the queries of a grid without saving
+PUT    /api/v1/gridbuilder/grids/:code/permissions     sets the groups with access
+PUT    /api/v1/gridbuilder/grids/:code/visibility      hides or shows in the menu
+DELETE /api/v1/gridbuilder/grids/:code?revision=       deletes
+GET    /api/v1/gridbuilder/groups                      Protheus user groups
+
+Compile together with the Grid Builder engine (user functions U_ZGR*, see fPrepara).
+Protected routes: do NOT list them in Public= of appserver.ini. Administrators only (group 000000).
+
+Every change to an existing grid requires the "revision" read before. If someone changed the grid in the
+meantime, the API returns HTTP 409 and nothing is saved.
+
+@type function
+@version 1.0
+/*/
+@Get("/api/v1/gridbuilder/status")
+User Function zGbRStatus()
+Return fRota({|jResp| fStatus(jResp) })
+
+@Get("/api/v1/gridbuilder/grids")
+User Function zGbRLista()
+Return fRota({|jResp| fLista(jResp) })
+
+@Get("/api/v1/gridbuilder/grids/:code")
+User Function zGbRLe()
+Return fRota({|jResp| fLe(jResp) })
+
+@Post("/api/v1/gridbuilder/grids")
+User Function zGbRSalva()
+Return fRota({|jResp| fSalva(jResp) })
+
+@Post("/api/v1/gridbuilder/test")
+User Function zGbRTesta()
+Return fRota({|jResp| fTesta(jResp) })
+
+@Put("/api/v1/gridbuilder/grids/:code/permissions")
+User Function zGbRPerm()
+Return fRota({|jResp| fPermissoes(jResp) })
+
+@Put("/api/v1/gridbuilder/grids/:code/visibility")
+User Function zGbROculta()
+Return fRota({|jResp| fVisibilidade(jResp) })
+
+@Delete("/api/v1/gridbuilder/grids/:code")
+User Function zGbRExclui()
+Return fRota({|jResp| fExclui(jResp) })
+
+@Get("/api/v1/gridbuilder/groups")
+User Function zGbRGrupos()
+Return fRota({|jResp| fGrupos(jResp) })
+
+// ============================================================================
+// ROUTE INFRASTRUCTURE
+// ============================================================================
+
+/*/{Protheus.doc} fRota
+Checks environment and access, runs the action and sends the response. bAcao fills in the JSON it receives
+and returns the HTTP status. A runtime error becomes HTTP 500 with the description.
+/*/
+Static Function fRota(bAcao)
+    Local jResp   := JsonObject():New()
+    Local oErro   := Nil
+    Local bErro   := ErrorBlock({|e| oErro := e, Break(e) })
+    Local nStatus := 500
+    Local cJson   := ""
+    Local cUtf8   := ""
+
+    Begin Sequence
+        nStatus := fPrepara(jResp)
+        If nStatus == 200
+            nStatus := Eval(bAcao, jResp)
+        EndIf
+    Recover
+        jResp   := JsonObject():New()
+        nStatus := fErro(jResp, 500, "ERRO_INTERNO", If(ValType(oErro) == "O", AllTrim(cValToChar(oErro:Description)), "Unknown error"))
+        If ValType(oErro) == "O"
+            ConOut("[zApiGridBuilder] " + cValToChar(oErro:Description) + CRLF + cValToChar(oErro:ErrorStack))
+        EndIf
+    End Sequence
+    ErrorBlock(bErro)
+
+    jResp["success"] := (nStatus < 400)
+    cJson := jResp:toJSON()
+    cUtf8 := EncodeUTF8(cJson)
+    If ValType(cUtf8) == "C" .And. !Empty(cUtf8)
+        cJson := cUtf8
+    EndIf
+
+    oRest:setKeyHeaderResponse("Content-Type", "application/json; charset=utf-8")
+    oRest:setStatusCode(nStatus)
+    oRest:setResponse(cJson)
+    FreeObj(jResp)
+Return .T.
+
+/*/{Protheus.doc} fErro
+Fills in the error response and returns the status itself, to be used directly in Return.
+/*/
+Static Function fErro(jResp, nStatus, cCodigo, cMsg)
+    jResp["code"]    := cCodigo
+    jResp["message"] := cMsg
+Return nStatus
+
+/*/{Protheus.doc} fPrepara
+Requirements of every route: engine compiled, database allowed, administrator and grid table.
+/*/
+Static Function fPrepara(jResp)
+    Local aFuncoes := {"U_ZGRALIAS", "U_ZGRTABS", "U_ZGRLINK", "U_ZGRDEC", "U_ZGRSQL", "U_ZGRPARAM", "U_ZGRQRY", "U_ZGRMEMO"}
+    Local cBanco   := ""
+    Local cLista   := ""
+    Local cAlias   := ""
+    Local nI       := 0
+
+    For nI := 1 To Len(aFuncoes)
+        If !FindFunction(aFuncoes[nI])
+            Return fErro(jResp, 503, "SEM_MOTOR", "Function " + aFuncoes[nI] + " is missing. Compile the Grid Builder engine in this RPO.")
+        EndIf
+    Next nI
+
+    cBanco := Upper(fBanco())
+    cLista := ";" + Upper(StrTran(AllTrim(cValToChar(SuperGetMV(GBR_PARDB, .F., ""))), " ", "")) + ";"
+    If Empty(cBanco) .Or. !((";" + cBanco + ";") $ cLista)
+        Return fErro(jResp, 403, "AMBIENTE_BLOQUEADO", "Database '" + cBanco + "' is not in parameter " + GBR_PARDB + ". Add it there to allow this API in this environment.")
+    EndIf
+
+    If !fEhAdmin()
+        Return fErro(jResp, 403, "SEM_ACESSO", "Only users of the administrators group may use this API.")
+    EndIf
+
+    cAlias := U_ZGRALIAS()
+    If Empty(cAlias)
+        Return fErro(jResp, 503, "SEM_TABELA", "Parameter MV_ZGRIDTB is empty or missing. Install the Grid Builder in this environment.")
+    EndIf
+    If !ChkFile(cAlias)
+        Return fErro(jResp, 503, "SEM_TABELA", "Table " + cAlias + " (MV_ZGRIDTB) does not exist in this environment. Install the Grid Builder.")
+    EndIf
+Return 200
+
+/*/{Protheus.doc} fBanco
+Name of the database the environment is connected to.
+/*/
+Static Function fBanco()
+    Local cAli := GetNextAlias()
+    Local cRet := ""
+
+    dbUseArea(.T., "TOPCONN", TcGenQry(,, "SELECT DB_NAME() BANCO"), cAli, .F., .T.)
+    If Select(cAli) > 0
+        cRet := AllTrim((cAli)->BANCO)
+        (cAli)->(dbCloseArea())
+    EndIf
+Return cRet
+
+/*/{Protheus.doc} fEhAdmin
+Tells whether the user authenticated in REST is an administrator.
+/*/
+Static Function fEhAdmin()
+    Local cId  := AllTrim(RetCodUsr())
+    Local aGrp := {}
+
+    If Empty(cId)
+        Return .F.
+    EndIf
+    If cId == GBR_GRPADM
+        Return .T.
+    EndIf
+    aGrp := UsrRetGrp(UsrRetName(cId), cId)
+Return ValType(aGrp) == "A" .And. aScan(aGrp, {|x| AllTrim(cValToChar(x)) == GBR_GRPADM }) > 0
+
+/*/{Protheus.doc} fLog
+Writes to the console who changed what.
+/*/
+Static Function fLog(cTexto)
+    ConOut("[zApiGridBuilder] " + DToS(Date()) + " " + Time() + " user " + AllTrim(RetCodUsr()) + ": " + cTexto)
+Return Nil
+
+/*/{Protheus.doc} fCorpo
+Reads the request body (UTF-8 JSON). Returns Nil if it is not a valid JSON object.
+/*/
+Static Function fCorpo()
+    Local jBody := JsonObject():New()
+    Local cBody := oRest:getBodyRequest()
+    Local cDec  := ""
+
+    If ValType(cBody) != "C" .Or. Empty(cBody)
+        Return Nil
+    EndIf
+    cDec := DecodeUTF8(cBody)
+    If ValType(cDec) == "C" .And. !Empty(cDec)
+        cBody := cDec
+    EndIf
+    If !Empty(jBody:FromJson(cBody))
+        Return Nil
+    EndIf
+Return jBody
+
+/*/{Protheus.doc} fCodUrl
+Grid code given in the URL.
+/*/
+Static Function fCodUrl()
+    Local jPath := oRest:getPathParamsRequest()
+Return If(ValType(jPath) == "J" .And. ValType(jPath["code"]) == "C", Upper(AllTrim(jPath["code"])), "")
+
+// ============================================================================
+// GRID TABLE ACCESS (same rules as the builder)
+// ============================================================================
+
+Static Function fCpo(cSufixo)
+Return U_ZGRALIAS() + "_" + cSufixo
+
+Static Function fTem(cSufixo)
+Return (U_ZGRALIAS())->(FieldPos(fCpo(cSufixo))) > 0
+
+Static Function fPega(cSufixo)
+Return (U_ZGRALIAS())->(FieldGet(FieldPos(fCpo(cSufixo))))
+
+Static Function fPoe(cSufixo, xValor)
+    Local nPos := (U_ZGRALIAS())->(FieldPos(fCpo(cSufixo)))
+    If nPos > 0
+        (U_ZGRALIAS())->(FieldPut(nPos, xValor))
+    EndIf
+Return nPos > 0
+
+/*/{Protheus.doc} fPoeConfig
+Writes the JSON to the memo field of the locked record.
+/*/
+Static Function fPoeConfig(cJson)
+    Local cAli := U_ZGRALIAS()
+    Local cCpo := fCpo("CONFIG")
+    (cAli)->&(cCpo) := cJson
+Return Nil
+
+/*/{Protheus.doc} fBusca
+Positions on the grid by code. Index 1 is FILIAL+CODIGO.
+/*/
+Static Function fBusca(cCod)
+    Local cAli  := U_ZGRALIAS()
+    Local cChv  := PadR(AllTrim(cCod), Len(fPega("CODIGO")))
+    Local lAcha := .F.
+
+    If Empty(cCod)
+        Return .F.
+    EndIf
+    (cAli)->(dbSetOrder(1))
+    If fTem("FILIAL")
+        lAcha := (cAli)->(dbSeek(xFilial(cAli) + cChv))
+        If !lAcha
+            lAcha := (cAli)->(dbSeek(Space(Len(fPega("FILIAL"))) + cChv))
+        EndIf
+    Else
+        lAcha := (cAli)->(dbSeek(cChv))
+    EndIf
+Return lAcha
+
+/*/{Protheus.doc} fConfig
+Configuration (JsonObject) of the current record, with code, title, status and groups taken from the table
+fields, which prevail. Nil if the stored JSON is invalid.
+/*/
+Static Function fConfig()
+    Local oJson := JsonObject():New()
+    Local cJson := AllTrim(StrTran(U_ZGRMEMO(U_ZGRALIAS(), fCpo("CONFIG")), Chr(0), ""))
+
+    If Empty(cJson) .Or. !Empty(oJson:FromJson(cJson))
+        Return Nil
+    EndIf
+    oJson["code"]   := AllTrim(fPega("CODIGO"))
+    oJson["title"]  := AllTrim(fPega("TITULO"))
+    oJson["hidden"] := fOculta()
+    If fTem("GRUPOS")
+        oJson["allowed_groups"] := fArrGrp(fPega("GRUPOS"))
+    EndIf
+Return oJson
+
+Static Function fOculta()
+Return fTem("STATUS") .And. fPega("STATUS") == "3"
+
+/*/{Protheus.doc} fRevisao
+Identifies the content of the current record: changes if any part of the grid changes.
+/*/
+Static Function fRevisao()
+    Local cTudo := AllTrim(fPega("CODIGO")) + "|" + AllTrim(fPega("TITULO")) + "|" + AllTrim(fPega("LAYOUT")) + "|"
+
+    cTudo += If(fTem("STATUS"), fPega("STATUS"), "") + "|"
+    cTudo += If(fTem("GRUPOS"), fNormGrp(fPega("GRUPOS")), "") + "|"
+    cTudo += U_ZGRMEMO(U_ZGRALIAS(), fCpo("CONFIG"))
+Return Lower(MD5(cTudo, 2))
+
+/*/{Protheus.doc} fArrGrp
+Groups text (";000001;000005;") to array.
+/*/
+Static Function fArrGrp(cGrupos)
+Return StrTokArr(StrTran(cGrupos, " ", ""), ";")
+
+/*/{Protheus.doc} fNormGrp
+Groups in a single format (";000001;000005;", sorted). Empty = public grid.
+/*/
+Static Function fNormGrp(cGrupos)
+    Local aGrp := fArrGrp(cGrupos)
+    Local cRet := ""
+    Local nI   := 0
+
+    aSort(aGrp)
+    For nI := 1 To Len(aGrp)
+        If !Empty(aGrp[nI]) .And. !((";" + aGrp[nI] + ";") $ (cRet + ";"))
+            cRet += ";" + aGrp[nI]
+        EndIf
+    Next nI
+Return If(Empty(cRet), "", cRet + ";")
+
+/*/{Protheus.doc} fFilhos
+Codes of the grids opened by the links of the configuration, without repetition.
+/*/
+Static Function fFilhos(oJson)
+    Local aTabs := oJson["tables"]
+    Local aCols := {}
+    Local aLink := {}
+    Local aRet  := {}
+    Local nT    := 0
+    Local nC    := 0
+
+    If ValType(aTabs) != "A"
+        Return aRet
+    EndIf
+    For nT := 1 To Len(aTabs)
+        aCols := aTabs[nT]["columns"]
+        If ValType(aCols) == "A"
+            For nC := 1 To Len(aCols)
+                aLink := U_ZGRLINK(aCols[nC])
+                If Len(aLink) > 0 .And. aScan(aRet, {|x| x == aLink[1] }) == 0
+                    AAdd(aRet, aLink[1])
+                EndIf
+            Next nC
+        EndIf
+    Next nT
+Return aRet
+
+/*/{Protheus.doc} fCodigos
+Codes of all grids of the branch.
+/*/
+Static Function fCodigos()
+    Local cAli := U_ZGRALIAS()
+    Local aRet := {}
+    Local cFil := If(fTem("FILIAL"), xFilial(cAli), "")
+
+    (cAli)->(dbSetOrder(1))
+    (cAli)->(dbGoTop())
+    While !(cAli)->(Eof())
+        If (!fTem("FILIAL") .Or. fPega("FILIAL") == cFil .Or. Empty(fPega("FILIAL"))) .And. !Empty(fPega("CODIGO"))
+            If aScan(aRet, {|x| x == AllTrim(fPega("CODIGO")) }) == 0
+                AAdd(aRet, AllTrim(fPega("CODIGO")))
+            EndIf
+        EndIf
+        (cAli)->(dbSkip())
+    EndDo
+Return aRet
+
+/*/{Protheus.doc} fQuemAbre
+Codes of the grids with a link to grid cCod.
+/*/
+Static Function fQuemAbre(cCod)
+    Local aCods := fCodigos()
+    Local aRet  := {}
+    Local oJson := Nil
+    Local nI    := 0
+
+    For nI := 1 To Len(aCods)
+        If !(aCods[nI] == cCod) .And. fBusca(aCods[nI])
+            oJson := fConfig()
+            If ValType(oJson) == "J" .And. aScan(fFilhos(oJson), {|x| x == cCod }) > 0
+                AAdd(aRet, aCods[nI])
+            EndIf
+        EndIf
+    Next nI
+Return aRet
+
+/*/{Protheus.doc} fRepassa
+Propagates the permissions of grid cPai to the ones opened by its links, at every level. Public grids and
+those that had the same previous groups (cAntes) receive them. No grid becomes public here.
+/*/
+Static Function fRepassa(cPai, cAntes, aFeitos, aMudou)
+    Local oPai   := Nil
+    Local oFilho := Nil
+    Local aCods  := {}
+    Local cAtual := ""
+    Local cGrpF  := ""
+    Local nI     := 0
+
+    AAdd(aFeitos, cPai)
+    If !fTem("GRUPOS") .Or. !fBusca(cPai)
+        Return .F.
+    EndIf
+    oPai   := fConfig()
+    cAtual := fNormGrp(fPega("GRUPOS"))
+    If ValType(oPai) != "J" .Or. Empty(cAtual)
+        Return .F.
+    EndIf
+    aCods := fFilhos(oPai)
+
+    For nI := 1 To Len(aCods)
+        If aScan(aFeitos, {|x| x == aCods[nI] }) > 0 .Or. !fBusca(aCods[nI])
+            Loop
+        EndIf
+        oFilho := fConfig()
+        If ValType(oFilho) != "J"
+            Loop
+        EndIf
+        cGrpF := fNormGrp(fPega("GRUPOS"))
+        If !(cGrpF == cAtual) .And. (Empty(cGrpF) .Or. cGrpF == cAntes)
+            If fGravaGrp(oFilho, cAtual)
+                AAdd(aMudou, aCods[nI])
+            EndIf
+        EndIf
+        fRepassa(aCods[nI], cGrpF, aFeitos, aMudou)
+    Next nI
+Return .T.
+
+/*/{Protheus.doc} fGravaGrp
+Writes the groups to the field and to the JSON of the current record.
+/*/
+Static Function fGravaGrp(oJson, cGrupos)
+    Local cAli := U_ZGRALIAS()
+
+    If !RecLock(cAli, .F.)
+        Return .F.
+    EndIf
+    fPoe("GRUPOS", PadR(cGrupos, Len(fPega("GRUPOS"))))
+    oJson["allowed_groups"] := fArrGrp(cGrupos)
+    fPoeConfig(oJson:ToJson())
+    (cAli)->(MsUnlock())
+Return .T.
+
+/*/{Protheus.doc} fTxtGrupos
+Checks the groups received (array) and returns them in the field format. Empty cErro = valid.
+/*/
+Static Function fTxtGrupos(aGrupos, cErro)
+    Local aLista := fListaGrp()
+    Local cRet   := ""
+    Local cGrp   := ""
+    Local nI     := 0
+
+    cErro := ""
+    If ValType(aGrupos) != "A"
+        cErro := "Send allowed_groups as a list of group codes."
+        Return ""
+    EndIf
+    For nI := 1 To Len(aGrupos)
+        cGrp := AllTrim(cValToChar(aGrupos[nI]))
+        If aScan(aLista, {|x| x[1] == cGrp }) == 0
+            cErro := "Group '" + cGrp + "' does not exist or is blocked in this environment."
+            Return ""
+        EndIf
+        cRet += ";" + cGrp
+    Next nI
+    cRet := fNormGrp(cRet)
+    If fTem("GRUPOS") .And. Len(cRet) > Len(fPega("GRUPOS"))
+        cErro := "The groups do not fit in field " + fCpo("GRUPOS") + "."
+    EndIf
+Return cRet
+
+/*/{Protheus.doc} fListaGrp
+Active user groups: { {code, name}, ... }
+/*/
+Static Function fListaGrp()
+    Local aRet  := {}
+    Local cAli  := GetNextAlias()
+    Local cErro := ""
+
+    If U_ZGRQRY("SELECT GR__ID, GR__NOME FROM SYS_GRP_GROUP WHERE GR__MSBLQL = '2' AND D_E_L_E_T_ = ' ' ORDER BY GR__ID", cAli, @cErro)
+        While !(cAli)->(Eof())
+            AAdd(aRet, { AllTrim(cValToChar((cAli)->GR__ID)), AllTrim(cValToChar((cAli)->GR__NOME)) })
+            (cAli)->(dbSkip())
+        EndDo
+        (cAli)->(dbCloseArea())
+    EndIf
+    If aScan(aRet, {|x| x[1] == GBR_GRPADM }) == 0
+        AAdd(aRet, { GBR_GRPADM, "ADMINISTRATORS" })
+    EndIf
+Return aRet
+
+// ============================================================================
+// ACTIONS
+// ============================================================================
+
+Static Function fStatus(jResp)
+    jResp["banco"]     := fBanco()
+    jResp["ambiente"]  := GetEnvServer()
+    jResp["empresa"]   := cEmpAnt
+    jResp["filial"]    := cFilAnt
+    jResp["tabela"]    := U_ZGRALIAS()
+    jResp["usuarioId"] := AllTrim(RetCodUsr())
+    jResp["usuario"]   := AllTrim(UsrRetName(RetCodUsr()))
+    jResp["grades"]    := Len(fCodigos())
+Return 200
+
+Static Function fGrupos(jResp)
+    Local aGrp := fListaGrp()
+    Local aRet := {}
+    Local jGrp := Nil
+    Local nI   := 0
+
+    For nI := 1 To Len(aGrp)
+        jGrp := JsonObject():New()
+        jGrp["id"]   := aGrp[nI, 1]
+        jGrp["nome"] := aGrp[nI, 2]
+        AAdd(aRet, jGrp)
+    Next nI
+    jResp["groups"] := aRet
+Return 200
+
+Static Function fLista(jResp)
+    Local aCods := fCodigos()
+    Local aRet  := {}
+    Local jItem := Nil
+    Local oJson := Nil
+    Local nI    := 0
+
+    For nI := 1 To Len(aCods)
+        If fBusca(aCods[nI])
+            oJson := fConfig()
+            jItem := JsonObject():New()
+            jItem["code"]           := aCods[nI]
+            jItem["title"]          := AllTrim(fPega("TITULO"))
+            jItem["layout"]         := AllTrim(fPega("LAYOUT"))
+            jItem["hidden"]         := fOculta()
+            jItem["allowed_groups"] := If(fTem("GRUPOS"), fArrGrp(fPega("GRUPOS")), {})
+            jItem["cadastro"]       := If(fTem("DTCAD"), DToS(fPega("DTCAD")), "")
+            jItem["abre"]           := If(ValType(oJson) == "J", fFilhos(oJson), {})
+            jItem["valida"]         := (ValType(oJson) == "J")
+            jItem["revision"]       := fRevisao()
+            AAdd(aRet, jItem)
+        EndIf
+    Next nI
+    jResp["grids"] := aRet
+Return 200
+
+/*/{Protheus.doc} fLe
+The grid followed by the ones opened by its links, at every level.
+/*/
+Static Function fLe(jResp)
+    Local cCod    := fCodUrl()
+    Local aCods   := {}
+    Local aGrids  := {}
+    Local aFalta  := {}
+    Local aFilhos := {}
+    Local jRev    := JsonObject():New()
+    Local oJson   := Nil
+    Local nPos    := 1
+    Local nI      := 0
+
+    If !fBusca(cCod)
+        Return fErro(jResp, 404, "NAO_ENCONTRADA", "Grid '" + cCod + "' does not exist.")
+    EndIf
+
+    AAdd(aCods, AllTrim(fPega("CODIGO")))
+    While nPos <= Len(aCods)
+        oJson := If(fBusca(aCods[nPos]), fConfig(), Nil)
+        If ValType(oJson) == "J"
+            AAdd(aGrids, oJson)
+            jRev[aCods[nPos]] := fRevisao()
+            aFilhos := fFilhos(oJson)
+            For nI := 1 To Len(aFilhos)
+                If aScan(aCods, {|x| x == aFilhos[nI] }) == 0
+                    AAdd(aCods, aFilhos[nI])
+                EndIf
+            Next nI
+        ElseIf nPos == 1
+            Return fErro(jResp, 422, "CONFIG_INVALIDA", "Grid '" + cCod + "' does not have a valid configuration.")
+        Else
+            AAdd(aFalta, aCods[nPos])
+        EndIf
+        nPos++
+    EndDo
+
+    jResp["grids"]     := aGrids
+    jResp["revisions"] := jRev
+    jResp["faltando"]  := aFalta
+    jResp["abertaPor"] := fQuemAbre(aCods[1])
+Return 200
+
+/*/{Protheus.doc} fSalva
+Body: { "grids": [ {...}, ... ], "replace": { "CODE": "revision", ... } }
+An existing grid is replaced only if it is in "replace" with the current revision. It keeps the permissions
+and visibility of this environment, as "Importar Grid" does. A new one receives those of the JSON.
+/*/
+Static Function fSalva(jResp)
+    Local jBody   := fCorpo()
+    Local jSubst  := Nil
+    Local jRev    := JsonObject():New()
+    Local aGrids  := {}
+    Local aGrava  := {}
+    Local aMudou  := {}
+    Local aCriou  := {}
+    Local aTrocou := {}
+    Local cCod    := ""
+    Local cErro   := ""
+    Local cGrupos := ""
+    Local lExiste := .F.
+    Local lOk     := .T.
+    Local nI      := 0
+
+    If ValType(jBody) != "J" .Or. ValType(jBody["grids"]) != "A" .Or. Len(jBody["grids"]) == 0
+        Return fErro(jResp, 400, "CORPO_INVALIDO", "Send a JSON object with the list 'grids'.")
+    EndIf
+    aGrids := jBody["grids"]
+    jSubst := If(ValType(jBody["replace"]) == "J", jBody["replace"], JsonObject():New())
+
+    // 1. Checks everything before writing anything
+    For nI := 1 To Len(aGrids)
+        If ValType(aGrids[nI]) != "J" .Or. !fValida(aGrids[nI], @cErro)
+            Return fErro(jResp, 422, "GRADE_INVALIDA", "Grid " + cValToChar(nI) + ": " + If(Empty(cErro), "invalid format.", cErro))
+        EndIf
+        cCod := Upper(AllTrim(aGrids[nI]["code"]))
+        If aScan(aGrava, {|x| x[2] == cCod }) > 0
+            Return fErro(jResp, 422, "GRADE_INVALIDA", "Code '" + cCod + "' is repeated.")
+        EndIf
+
+        lExiste := fBusca(cCod)
+        If lExiste .And. ValType(jSubst[cCod]) != "C"
+            Return fErro(jResp, 409, "JA_EXISTE", "Grid '" + cCod + "' already exists. To replace it, send its revision in 'replace'.")
+        EndIf
+        If lExiste .And. !(Lower(jSubst[cCod]) == fRevisao())
+            Return fErro(jResp, 409, "REVISAO_DIFERENTE", "Grid '" + cCod + "' was changed by someone else. Read it again before saving.")
+        EndIf
+        If !lExiste .And. ValType(jSubst[cCod]) == "C"
+            Return fErro(jResp, 409, "NAO_ENCONTRADA", "Grid '" + cCod + "' no longer exists.")
+        EndIf
+
+        If lExiste
+            cGrupos := If(fTem("GRUPOS"), fNormGrp(fPega("GRUPOS")), "")
+        Else
+            cGrupos := fTxtGrupos(aGrids[nI]["allowed_groups"], @cErro)
+            If !Empty(cErro)
+                Return fErro(jResp, 422, "GRUPO_INVALIDO", "Grid '" + cCod + "': " + cErro)
+            EndIf
+        EndIf
+        AAdd(aGrava, { aGrids[nI], cCod, lExiste, cGrupos })
+    Next nI
+
+    // 2. Writes all or nothing
+    Begin Transaction
+        Begin Sequence
+            For nI := 1 To Len(aGrava)
+                If !fGrava(aGrava[nI, 1], aGrava[nI, 2], aGrava[nI, 3], aGrava[nI, 4])
+                    lOk := .F.
+                    Exit
+                EndIf
+            Next nI
+            // Public dependencies receive the permissions of the grid that opens them
+            If lOk
+                For nI := 1 To Len(aGrava)
+                    fRepassa(aGrava[nI, 2], aGrava[nI, 4], {}, aMudou)
+                Next nI
+            EndIf
+        Recover
+            lOk := .F.
+        End Sequence
+        If !lOk
+            DisarmTransaction()
+        EndIf
+    End Transaction
+
+    If !lOk
+        Return fErro(jResp, 500, "ERRO_GRAVACAO", "Could not write to table " + U_ZGRALIAS() + ". Nothing was saved.")
+    EndIf
+
+    For nI := 1 To Len(aGrava)
+        If fBusca(aGrava[nI, 2])
+            jRev[aGrava[nI, 2]] := fRevisao()
+        EndIf
+        If aGrava[nI, 3]
+            AAdd(aTrocou, aGrava[nI, 2])
+        Else
+            AAdd(aCriou, aGrava[nI, 2])
+        EndIf
+        fLog(If(aGrava[nI, 3], "replaced ", "created ") + aGrava[nI, 2])
+    Next nI
+
+    jResp["criadas"]              := aCriou
+    jResp["substituidas"]         := aTrocou
+    jResp["revisions"]            := jRev
+    jResp["permissoesRepassadas"] := aMudou
+Return 200
+
+/*/{Protheus.doc} fGrava
+Writes the record of a grid (new or replaced).
+/*/
+Static Function fGrava(oJson, cCod, lExiste, cGrupos)
+    Local cAli    := U_ZGRALIAS()
+    Local cStatus := If(ValType(oJson["hidden"]) == "L" .And. oJson["hidden"], "3", "1")
+
+    If lExiste .And. !fBusca(cCod)
+        Return .F.
+    EndIf
+    oJson["code"]           := cCod
+    oJson["allowed_groups"] := fArrGrp(cGrupos)
+
+    If !RecLock(cAli, !lExiste)
+        Return .F.
+    EndIf
+    If !lExiste
+        fPoe("FILIAL", xFilial(cAli))
+        fPoe("CODIGO", cCod)
+        fPoe("STATUS", cStatus)
+        fPoe("DTCAD", dDataBase)
+        If fTem("GRUPOS")
+            fPoe("GRUPOS", PadR(cGrupos, Len(fPega("GRUPOS"))))
+        EndIf
+    EndIf
+    fPoe("TITULO", AllTrim(oJson["title"]))
+    fPoe("LAYOUT", oJson["layout"])
+    fPoeConfig(oJson:ToJson())
+    (cAli)->(MsUnlock())
+Return .T.
+
+/*/{Protheus.doc} fPermissoes
+Body: { "allowed_groups": ["000000", ...], "revision": "..." }. Empty list = all users.
+/*/
+Static Function fPermissoes(jResp)
+    Local jBody   := fCorpo()
+    Local cCod    := fCodUrl()
+    Local cErro   := ""
+    Local cGrupos := ""
+    Local cAntes  := ""
+    Local aMudou  := {}
+    Local oJson   := Nil
+    Local nStatus := fConfere(jResp, jBody, cCod)
+
+    If nStatus != 200
+        Return nStatus
+    EndIf
+    If !fTem("GRUPOS")
+        Return fErro(jResp, 422, "SEM_CAMPO", "The table does not have field " + fCpo("GRUPOS") + ".")
+    EndIf
+    cGrupos := fTxtGrupos(jBody["allowed_groups"], @cErro)
+    If !Empty(cErro)
+        Return fErro(jResp, 422, "GRUPO_INVALIDO", cErro)
+    EndIf
+    oJson := fConfig()
+    If ValType(oJson) != "J"
+        Return fErro(jResp, 422, "CONFIG_INVALIDA", "Grid '" + cCod + "' does not have a valid configuration.")
+    EndIf
+
+    cAntes := fNormGrp(fPega("GRUPOS"))
+    If !fGravaGrp(oJson, cGrupos)
+        Return fErro(jResp, 409, "BLOQUEADA", "Grid '" + cCod + "' is in use. Try again.")
+    EndIf
+    fRepassa(cCod, cAntes, {}, aMudou)
+    fLog("permissions of " + cCod + ": [" + cAntes + "] to [" + cGrupos + "]")
+
+    fBusca(cCod)
+    jResp["antes"]                := fArrGrp(cAntes)
+    jResp["allowed_groups"]       := fArrGrp(cGrupos)
+    jResp["permissoesRepassadas"] := aMudou
+    jResp["revision"]             := fRevisao()
+Return 200
+
+/*/{Protheus.doc} fVisibilidade
+Body: { "hidden": true, "revision": "..." }. A hidden grid opens only through a link.
+/*/
+Static Function fVisibilidade(jResp)
+    Local jBody   := fCorpo()
+    Local cCod    := fCodUrl()
+    Local cAli    := U_ZGRALIAS()
+    Local nStatus := fConfere(jResp, jBody, cCod)
+
+    If nStatus != 200
+        Return nStatus
+    EndIf
+    If ValType(jBody["hidden"]) != "L"
+        Return fErro(jResp, 400, "CORPO_INVALIDO", "Send 'hidden' as true or false.")
+    EndIf
+    If !fTem("STATUS")
+        Return fErro(jResp, 422, "SEM_CAMPO", "The table does not have field " + fCpo("STATUS") + ".")
+    EndIf
+    If !RecLock(cAli, .F.)
+        Return fErro(jResp, 409, "BLOQUEADA", "Grid '" + cCod + "' is in use. Try again.")
+    EndIf
+    fPoe("STATUS", If(jBody["hidden"], "3", "1"))
+    (cAli)->(MsUnlock())
+    fLog(If(jBody["hidden"], "hid ", "showed ") + cCod)
+
+    jResp["hidden"]   := fOculta()
+    jResp["revision"] := fRevisao()
+Return 200
+
+/*/{Protheus.doc} fExclui
+Deletes the grid (logical deletion). The revision goes in the URL: ?revision=...
+/*/
+Static Function fExclui(jResp)
+    Local jQuery  := oRest:getQueryRequest()
+    Local cCod    := fCodUrl()
+    Local cAli    := U_ZGRALIAS()
+    Local aUso    := {}
+    Local nStatus := fConfere(jResp, jQuery, cCod)
+
+    If nStatus != 200
+        Return nStatus
+    EndIf
+    aUso := fQuemAbre(cCod)
+
+    If !fBusca(cCod) .Or. !RecLock(cAli, .F.)
+        Return fErro(jResp, 409, "BLOQUEADA", "Grid '" + cCod + "' is in use. Try again.")
+    EndIf
+    (cAli)->(dbDelete())
+    (cAli)->(MsUnlock())
+    fLog("deleted " + cCod)
+
+    jResp["excluida"]        := cCod
+    jResp["linksQuebrados"]  := aUso
+Return 200
+
+/*/{Protheus.doc} fConfere
+Positions on the grid and checks the revision given in jDados. Returns 200 or the error status.
+/*/
+Static Function fConfere(jResp, jDados, cCod)
+    If ValType(jDados) != "J" .Or. ValType(jDados["revision"]) != "C" .Or. Empty(jDados["revision"])
+        Return fErro(jResp, 400, "SEM_REVISAO", "Send the 'revision' read from the grid.")
+    EndIf
+    If !fBusca(cCod)
+        Return fErro(jResp, 404, "NAO_ENCONTRADA", "Grid '" + cCod + "' does not exist.")
+    EndIf
+    If !(Lower(AllTrim(jDados["revision"])) == fRevisao())
+        Return fErro(jResp, 409, "REVISAO_DIFERENTE", "Grid '" + cCod + "' was changed by someone else. Read it again before changing.")
+    EndIf
+Return 200
+
+// ============================================================================
+// QUERY VALIDATION AND TEST
+// ============================================================================
+
+/*/{Protheus.doc} fValida
+Checks the grid structure (same rules as "Importar Grid" plus field sizes).
+/*/
+Static Function fValida(oJson, cErro)
+    Local aLayouts := GBR_LAYOUTS
+    Local cCod     := ""
+    Local cChar    := ""
+    Local cMsg     := ""
+    Local oTab     := Nil
+    Local nI       := 0
+
+    cErro := ""
+    If ValType(oJson["code"]) != "C" .Or. Empty(oJson["code"]) .Or. ValType(oJson["title"]) != "C" .Or. Empty(oJson["title"]) .Or. ;
+       ValType(oJson["layout"]) != "C" .Or. ValType(oJson["tables"]) != "A" .Or. ValType(oJson["params"]) != "A"
+        cErro := "code, title, layout, tables and params are required."
+        Return .F.
+    EndIf
+
+    cCod := Upper(AllTrim(oJson["code"]))
+    If Len(cCod) > Len(fPega("CODIGO"))
+        cErro := "code '" + cCod + "' does not fit in field " + fCpo("CODIGO") + "."
+        Return .F.
+    EndIf
+    For nI := 1 To Len(cCod)
+        cChar := SubStr(cCod, nI, 1)
+        If !(cChar $ "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+            cErro := "code '" + cCod + "' may only have letters, digits and _."
+            Return .F.
+        EndIf
+    Next nI
+    If Len(AllTrim(oJson["title"])) > Len(fPega("TITULO"))
+        cErro := "the title does not fit in field " + fCpo("TITULO") + "."
+        Return .F.
+    EndIf
+    If aScan(aLayouts, {|x| x == oJson["layout"] }) == 0
+        cErro := "layout '" + oJson["layout"] + "' does not exist."
+        Return .F.
+    EndIf
+    If Len(oJson["tables"]) != U_ZGRTABS(oJson["layout"])
+        cErro := "layout '" + oJson["layout"] + "' needs " + cValToChar(U_ZGRTABS(oJson["layout"])) + " table(s)."
+        Return .F.
+    EndIf
+
+    For nI := 1 To Len(oJson["tables"])
+        oTab := oJson["tables"][nI]
+        If ValType(oTab) != "J" .Or. ValType(oTab["sql"]) != "C" .Or. ValType(oTab["columns"]) != "A"
+            cErro := "table " + cValToChar(nI) + " is incomplete."
+            Return .F.
+        EndIf
+        If (nI == 1 .Or. !Empty(oTab["sql"])) .And. !fSqlSeguro(oTab["sql"], @cMsg)
+            cErro := "table " + cValToChar(nI) + ": " + cMsg
+            Return .F.
+        EndIf
+    Next nI
+    For nI := 1 To Len(oJson["params"])
+        If ValType(oJson["params"][nI]) != "J" .Or. ValType(oJson["params"][nI]["tag"]) != "C" .Or. ValType(oJson["params"][nI]["tipo"]) != "C"
+            cErro := "parameter " + cValToChar(nI) + " is incomplete."
+            Return .F.
+        EndIf
+    Next nI
+Return .T.
+
+/*/{Protheus.doc} fSqlSeguro
+Accepts only SELECT. Stricter than the builder: compares whole words with any separator (e.g. "DELETE(")
+and also blocks SELECT INTO and access to other servers.
+/*/
+Static Function fSqlSeguro(cSql, cMsg)
+    Local aBloq  := GBR_BLOQUEIO
+    Local cTexto := Upper(AllTrim(cSql))
+    Local cPalav := " "
+    Local cChar  := ""
+    Local nI     := 0
+
+    cMsg := ""
+    For nI := 1 To Len(cTexto)
+        cChar  := SubStr(cTexto, nI, 1)
+        cPalav += If((cChar >= "A" .And. cChar <= "Z") .Or. (cChar >= "0" .And. cChar <= "9") .Or. cChar == "_", cChar, " ")
+    Next nI
+    cPalav += " "
+
+    If !(Left(cPalav, 8) == " SELECT ")
+        cMsg := "the query must start with SELECT."
+        Return .F.
+    EndIf
+    If ";" $ cTexto
+        cMsg := "semicolon is not allowed."
+        Return .F.
+    EndIf
+    For nI := 1 To Len(aBloq)
+        If (" " + aBloq[nI] + " ") $ cPalav
+            cMsg := "word not allowed: " + aBloq[nI] + "."
+            Return .F.
+        EndIf
+    Next nI
+Return .T.
+
+/*/{Protheus.doc} fTesta
+Runs the queries of the grid without saving anything.
+Body: { "grid": {...}, "values": { "$PTAG": "value" }, "limit": 0 }
+limit 0 only checks syntax and columns (TOP 0). A parameter without a value receives a neutral one.
+/*/
+Static Function fTesta(jResp)
+    Local jBody  := fCorpo()
+    Local jVals  := Nil
+    Local oGrid  := Nil
+    Local jTab   := Nil
+    Local aPares := {}
+    Local aRet   := {}
+    Local cErro  := ""
+    Local nLimit := 0
+    Local nI     := 0
+    Local lOk    := .T.
+
+    If ValType(jBody) != "J" .Or. ValType(jBody["grid"]) != "J"
+        Return fErro(jResp, 400, "CORPO_INVALIDO", "Send a JSON object with the grid in 'grid'.")
+    EndIf
+    oGrid := jBody["grid"]
+    If !fValida(oGrid, @cErro)
+        Return fErro(jResp, 422, "GRADE_INVALIDA", cErro)
+    EndIf
+    jVals := If(ValType(jBody["values"]) == "J", jBody["values"], JsonObject():New())
+    If ValType(jBody["limit"]) == "N"
+        nLimit := Max(0, Min(GBR_MAXLIN, Int(jBody["limit"])))
+    EndIf
+
+    aPares := fValores(oGrid["params"], jVals, @cErro)
+    If !Empty(cErro)
+        Return fErro(jResp, 422, "VALOR_INVALIDO", cErro)
+    EndIf
+
+    For nI := 1 To Len(oGrid["tables"])
+        If !Empty(oGrid["tables"][nI]["sql"])
+            jTab := fTestaTab(oGrid["tables"][nI]["sql"], aPares, nLimit)
+            jTab["index"] := nI
+            lOk := lOk .And. jTab["ok"]
+            AAdd(aRet, jTab)
+        EndIf
+    Next nI
+    jResp["ok"]     := lOk
+    jResp["limit"]  := nLimit
+    jResp["tables"] := aRet
+Return 200
+
+/*/{Protheus.doc} fValores
+Pairs { tag, type, value, decimals } for U_ZGRPARAM, from the grid parameters.
+/*/
+Static Function fValores(aParams, jVals, cErro)
+    Local aRet  := {}
+    Local cTag  := ""
+    Local cTipo := ""
+    Local cVal  := ""
+    Local cChar := ""
+    Local nI    := 0
+    Local nJ    := 0
+    Local lTem  := .F.
+
+    cErro := ""
+    For nI := 1 To Len(aParams)
+        cTag  := aParams[nI]["tag"]
+        cTipo := aParams[nI]["tipo"]
+        lTem  := (ValType(jVals[cTag]) $ "CN")
+        cVal  := If(lTem, AllTrim(cValToChar(jVals[cTag])), "")
+
+        Do Case
+            Case cTipo == "Data"
+                cVal := If(lTem, cVal, DToS(Date()))
+            Case cTipo == "Numero" .Or. cTipo == "Numero Decimal"
+                cVal := If(lTem, cVal, "0")
+            Otherwise
+                cVal := If(lTem, cVal, "1")
+        EndCase
+
+        // These types go into the SQL without quote handling: digits only
+        If cTipo $ "Data|Numero|Numero Decimal"
+            For nJ := 1 To Len(cVal)
+                cChar := SubStr(cVal, nJ, 1)
+                If !(cChar $ "0123456789") .And. !(cTipo == "Numero Decimal" .And. cChar $ ".-")
+                    cErro := "The value of " + cTag + " (" + cTipo + ") may only have digits. Dates as YYYYMMDD."
+                    Return {}
+                EndIf
+            Next nJ
+        EndIf
+        AAdd(aRet, { cTag, cTipo, cVal, U_ZGRDEC(cTipo, aParams[nI]["decimais"], aParams[nI]["tamanho"]) })
+    Next nI
+Return aRet
+
+/*/{Protheus.doc} fTestaTab
+Runs a query with TOP nLimit and returns columns, rows or the database error.
+/*/
+Static Function fTestaTab(cSql, aPares, nLimit)
+    Local jTab    := JsonObject():New()
+    Local jCol    := Nil
+    Local aInval  := {}
+    Local aStruct := {}
+    Local aCols   := {}
+    Local aLinhas := {}
+    Local aLinha  := {}
+    Local cAli    := GetNextAlias()
+    Local cErro   := ""
+    Local xVal    := Nil
+    Local nI      := 0
+
+    jTab["ok"] := .F.
+    cSql := U_ZGRSQL(cSql, @aInval)
+    If Len(aInval) > 0
+        jTab["erro"] := "Unknown constant: " + aInval[1]
+        Return jTab
+    EndIf
+    cSql := fTop(U_ZGRPARAM(cSql, aPares), nLimit)
+
+    If !U_ZGRQRY(cSql, cAli, @cErro)
+        jTab["erro"] := fErroSql(cSql, AllTrim(cErro))
+        Return jTab
+    EndIf
+
+    aStruct := (cAli)->(dbStruct())
+    For nI := 1 To Len(aStruct)
+        jCol := JsonObject():New()
+        jCol["field"]    := AllTrim(aStruct[nI, 1])
+        jCol["type"]     := aStruct[nI, 2]
+        jCol["size"]     := aStruct[nI, 3]
+        jCol["decimals"] := aStruct[nI, 4]
+        AAdd(aCols, jCol)
+    Next nI
+
+    While !(cAli)->(Eof()) .And. Len(aLinhas) < nLimit
+        aLinha := {}
+        For nI := 1 To Len(aStruct)
+            xVal := (cAli)->(FieldGet(nI))
+            If ValType(xVal) != "N"
+                xVal := If(ValType(xVal) == "D", DToS(xVal), AllTrim(cValToChar(xVal)))
+            EndIf
+            AAdd(aLinha, xVal)
+        Next nI
+        AAdd(aLinhas, aLinha)
+        (cAli)->(dbSkip())
+    EndDo
+    (cAli)->(dbCloseArea())
+
+    jTab["ok"]      := .T.
+    jTab["columns"] := aCols
+    jTab["rows"]    := aLinhas
+Return jTab
+
+/*/{Protheus.doc} fErroSql
+Database message for a query that did not open. dbUseArea does not always give the reason, so the query is
+sent again through TCSqlExec, which fills in TCSqlError. Only receives SQL already approved by fSqlSeguro
+(SELECT only). Without a database message, returns cPadrao.
+/*/
+Static Function fErroSql(cSql, cPadrao)
+    Local cErro := ""
+
+    If TCSqlExec(cSql) < 0
+        cErro := AllTrim(cValToChar(TCSqlError()))
+        cErro := StrTran(StrTran(cErro, Chr(13), " "), Chr(10), " ")
+    EndIf
+Return If(Empty(cErro), cPadrao, Left(cErro, 1000))
+
+/*/{Protheus.doc} fTop
+Applies TOP nTop to the first SELECT, replacing an existing TOP.
+/*/
+Static Function fTop(cSql, nTop)
+    Local cResto := fSemEsp(SubStr(fSemEsp(cSql), 7))
+    Local cPref  := "SELECT"
+    Local cSep   := " (" + Chr(9) + Chr(10) + Chr(13)
+    Local nPos   := 0
+
+    If Upper(Left(cResto, 8)) == "DISTINCT" .And. SubStr(cResto, 9, 1) $ cSep
+        cPref  := "SELECT DISTINCT"
+        cResto := fSemEsp(SubStr(cResto, 9))
+    EndIf
+    If Upper(Left(cResto, 3)) == "TOP" .And. SubStr(cResto, 4, 1) $ cSep
+        cResto := fSemEsp(SubStr(cResto, 4))
+        If Left(cResto, 1) == "("
+            nPos := At(")", cResto)
+        Else
+            While SubStr(cResto, nPos + 1, 1) $ "0123456789" .And. nPos < Len(cResto)
+                nPos++
+            EndDo
+        EndIf
+        cResto := fSemEsp(SubStr(cResto, nPos + 1))
+    EndIf
+Return cPref + " TOP " + cValToChar(nTop) + " " + cResto
+
+/*/{Protheus.doc} fSemEsp
+Removes spaces, tabs and line breaks from the start of the text.
+/*/
+Static Function fSemEsp(cTexto)
+    Local nPos := 1
+    While nPos <= Len(cTexto) .And. SubStr(cTexto, nPos, 1) $ (" " + Chr(9) + Chr(10) + Chr(13))
+        nPos++
+    EndDo
+Return SubStr(cTexto, nPos)

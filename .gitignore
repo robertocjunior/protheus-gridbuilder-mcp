@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+dist/
+.venv/
+*.erx
+*.ppx_tlpp
+console_error.log

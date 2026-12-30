@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "protheus-gridbuilder-mcp"
+version = "1.0.0"
+description = "MCP server and CLI that let AI agents build reports in a TOTVS Protheus Grid Builder"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+gridbuilder = "gridbuilder.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gridbuilder"]

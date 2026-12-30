@@ -1,0 +1,253 @@
+{
+  "grids": [
+    {
+      "code": "SAMPLE",
+      "title": "Invoices by Customer",
+      "layout": "1x1",
+      "tables": [
+        {
+          "index": 1,
+          "title": "Customers",
+          "sql": "SELECT SF2.F2_FILIAL AS BRANCH, SF2.F2_CLIENTE AS CUSTOMER, SF2.F2_LOJA AS STORE, RTRIM(MAX(ISNULL(SA1.A1_NOME, ''))) AS NAME, MIN(SF2.F2_EMISSAO) AS FIRSTNF, MAX(SF2.F2_EMISSAO) AS LASTNF, COUNT(*) AS QTY, CAST(SUM(SF2.F2_VALBRUT) AS DECIMAL(15,2)) AS TOTAL FROM SF2010 SF2 LEFT JOIN SA1010 SA1 ON SA1.A1_FILIAL = ' ' AND SA1.A1_COD = SF2.F2_CLIENTE AND SA1.A1_LOJA = SF2.F2_LOJA AND SA1.D_E_L_E_T_ = ' ' WHERE SF2.D_E_L_E_T_ = ' ' AND SF2.F2_FILIAL IN ($CFILIAIS) AND SF2.F2_EMISSAO BETWEEN $PDTFROM AND $PDTTO AND ($PCUSTOMER = '' OR SF2.F2_CLIENTE = $PCUSTOMER) GROUP BY SF2.F2_FILIAL, SF2.F2_CLIENTE, SF2.F2_LOJA ORDER BY TOTAL DESC",
+          "columns": [
+            {
+              "id": "COL_1_1_branch",
+              "pos": 1,
+              "field": "BRANCH",
+              "type": "C",
+              "width": 70,
+              "decimals": 0,
+              "title": "Branch"
+            },
+            {
+              "id": "COL_1_2_customer",
+              "pos": 2,
+              "field": "CUSTOMER",
+              "type": "C",
+              "width": 85,
+              "decimals": 0,
+              "title": "Customer"
+            },
+            {
+              "id": "COL_1_3_store",
+              "pos": 3,
+              "field": "STORE",
+              "type": "C",
+              "width": 60,
+              "decimals": 0,
+              "title": "Store"
+            },
+            {
+              "id": "COL_1_4_name",
+              "pos": 4,
+              "field": "NAME",
+              "type": "C",
+              "width": 280,
+              "decimals": 0,
+              "title": "Customer Name",
+              "link": {
+                "grid": "SAMPLENF",
+                "params": [
+                  {
+                    "tag": "$PBRANCH",
+                    "field": "BRANCH"
+                  },
+                  {
+                    "tag": "$PCUSTOMER",
+                    "field": "CUSTOMER"
+                  },
+                  {
+                    "tag": "$PSTORE",
+                    "field": "STORE"
+                  },
+                  {
+                    "tag": "$PDTFROM",
+                    "field": "FIRSTNF"
+                  },
+                  {
+                    "tag": "$PDTTO",
+                    "field": "LASTNF"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "COL_1_7_qty",
+              "pos": 7,
+              "field": "QTY",
+              "type": "N",
+              "width": 85,
+              "decimals": 0,
+              "title": "Invoices"
+            },
+            {
+              "id": "COL_1_8_total",
+              "pos": 8,
+              "field": "TOTAL",
+              "type": "N",
+              "width": 115,
+              "decimals": 2,
+              "title": "Total"
+            },
+            {
+              "id": "COL_1_5_firstnf",
+              "pos": 5,
+              "field": "FIRSTNF",
+              "type": "C",
+              "width": 120,
+              "decimals": 0,
+              "title": "First Issue"
+            },
+            {
+              "id": "COL_1_6_lastnf",
+              "pos": 6,
+              "field": "LASTNF",
+              "type": "C",
+              "width": 120,
+              "decimals": 0,
+              "title": "Last Issue"
+            }
+          ]
+        }
+      ],
+      "params": [
+        {
+          "tag": "$PDTFROM",
+          "tipo": "Data",
+          "obrigatorio": true,
+          "nome": "Issued from",
+          "tamanho": 0,
+          "opcoes": "",
+          "decimais": 0
+        },
+        {
+          "tag": "$PDTTO",
+          "tipo": "Data",
+          "obrigatorio": true,
+          "nome": "Issued to",
+          "tamanho": 0,
+          "opcoes": "",
+          "decimais": 0
+        },
+        {
+          "tag": "$PCUSTOMER",
+          "tipo": "Caractere",
+          "obrigatorio": false,
+          "nome": "Customer (blank = all)",
+          "tamanho": 6,
+          "opcoes": "",
+          "decimais": 0
+        }
+      ],
+      "load_batch": 100,
+      "load_total": 0,
+      "allowed_groups": [
+        "000000"
+      ],
+      "hidden": false
+    },
+    {
+      "code": "SAMPLENF",
+      "title": "Customer Invoices",
+      "layout": "1x1",
+      "tables": [
+        {
+          "index": 1,
+          "title": "Invoices",
+          "sql": "SELECT SF2.F2_DOC AS INVOICE, SF2.F2_SERIE AS SERIES, SUBSTRING(SF2.F2_EMISSAO, 7, 2) + '/' + SUBSTRING(SF2.F2_EMISSAO, 5, 2) + '/' + SUBSTRING(SF2.F2_EMISSAO, 1, 4) AS ISSUED, CAST(SF2.F2_VALBRUT AS DECIMAL(15,2)) AS AMOUNT FROM SF2010 SF2 WHERE SF2.D_E_L_E_T_ = ' ' AND SF2.F2_FILIAL = $PBRANCH AND SF2.F2_CLIENTE = $PCUSTOMER AND SF2.F2_LOJA = $PSTORE AND SF2.F2_EMISSAO BETWEEN $PDTFROM AND $PDTTO ORDER BY SF2.F2_EMISSAO, SF2.F2_DOC",
+          "columns": [
+            {
+              "id": "COL_1_1_invoice",
+              "pos": 1,
+              "field": "INVOICE",
+              "type": "C",
+              "width": 90,
+              "decimals": 0,
+              "title": "Invoice"
+            },
+            {
+              "id": "COL_1_2_series",
+              "pos": 2,
+              "field": "SERIES",
+              "type": "C",
+              "width": 60,
+              "decimals": 0,
+              "title": "Series"
+            },
+            {
+              "id": "COL_1_3_issued",
+              "pos": 3,
+              "field": "ISSUED",
+              "type": "C",
+              "width": 90,
+              "decimals": 0,
+              "title": "Issued"
+            },
+            {
+              "id": "COL_1_4_amount",
+              "pos": 4,
+              "field": "AMOUNT",
+              "type": "N",
+              "width": 115,
+              "decimals": 2,
+              "title": "Amount"
+            }
+          ]
+        }
+      ],
+      "params": [
+        {
+          "tag": "$PBRANCH",
+          "tipo": "Caractere",
+          "obrigatorio": true,
+          "nome": "Branch",
+          "tamanho": 6,
+          "opcoes": "",
+          "decimais": 0
+        },
+        {
+          "tag": "$PCUSTOMER",
+          "tipo": "Caractere",
+          "obrigatorio": true,
+          "nome": "Customer",
+          "tamanho": 6,
+          "opcoes": "",
+          "decimais": 0
+        },
+        {
+          "tag": "$PSTORE",
+          "tipo": "Caractere",
+          "obrigatorio": true,
+          "nome": "Store",
+          "tamanho": 2,
+          "opcoes": "",
+          "decimais": 0
+        },
+        {
+          "tag": "$PDTFROM",
+          "tipo": "Data",
+          "obrigatorio": true,
+          "nome": "Issued from",
+          "tamanho": 0,
+          "opcoes": "",
+          "decimais": 0
+        },
+        {
+          "tag": "$PDTTO",
+          "tipo": "Data",
+          "obrigatorio": true,
+          "nome": "Issued to",
+          "tamanho": 0,
+          "opcoes": "",
+          "decimais": 0
+        }
+      ],
+      "load_batch": 100,
+      "load_total": 0,
+      "allowed_groups": [
+        "000000"
+      ],
+      "hidden": true
+    }
+  ]
+}
